@@ -11,16 +11,20 @@ document.body.appendChild(renderer.domElement)
 const scene = new THREE.Scene()
 scene.background = new THREE.Color(0x101018)
 
+// 相机相对载具的固定偏移与注视点偏移（车后方 +Z 7 单位、上方 3 单位，看向车前方 -Z 4 单位）
+const CAM_OFFSET = new THREE.Vector3(0, 3.0, 7.0)
+const LOOK_OFFSET = new THREE.Vector3(0, 0, -4.0)
+
 const camera = new THREE.PerspectiveCamera(
   50,
   window.innerWidth / window.innerHeight,
   0.1,
   1000
 )
-camera.position.set(2.3, 1.9, 3.1)
-camera.lookAt(0, 0, 0)
+camera.position.copy(CAM_OFFSET)
+camera.lookAt(LOOK_OFFSET)
 
-// 载具
+// 载具（车头朝 -Z，与相机在 +Z 的跟车视角一致）
 const vehicle = new THREE.Group()
 scene.add(vehicle)
 
@@ -31,11 +35,12 @@ const body = new THREE.Mesh(
 body.position.set(0, 0.55, 0)
 vehicle.add(body)
 
+// 驾驶舱偏向 +Z（靠近相机一侧），即位于车身后部，车头因此朝 -Z
 const cockpit = new THREE.Mesh(
   new THREE.BoxGeometry(0.85, 0.45, 1.0),
   new THREE.MeshLambertMaterial({ color: 0x2a2d3a, flatShading: true })
 )
-cockpit.position.set(0, 1.02, -0.15)
+cockpit.position.set(0, 1.02, 0.15)
 vehicle.add(cockpit)
 
 const wheelGeometry = new THREE.CylinderGeometry(0.28, 0.28, 0.18, 8)
@@ -53,9 +58,9 @@ for (const x of [-0.55, 0.55]) {
   }
 }
 
-// 地面
+// 地面：200×200，够车开出视野，地平线也接近真实位置
 const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(60, 60),
+  new THREE.PlaneGeometry(200, 200),
   new THREE.MeshLambertMaterial({ color: 0x3a4a3a })
 )
 ground.rotation.x = -Math.PI / 2
@@ -88,7 +93,6 @@ scene.add(ambientLight)
 const RENDER_WIDTH = 320
 const RENDER_HEIGHT = 180
 
-// 创建深度纹理并挂载到 RT，供后处理阶段采样线性深度
 const depthTexture = new THREE.DepthTexture(RENDER_WIDTH, RENDER_HEIGHT)
 depthTexture.format = THREE.DepthFormat
 depthTexture.type = THREE.UnsignedIntType
@@ -103,7 +107,7 @@ const renderTarget = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, {
   depthTexture,
 })
 
-// ==================== 后处理（全屏 Quad + 感知空间限色 + 深度描边） ====================
+// ==================== 后处理（全屏 Quad + 感知空间限色 + 拉普拉斯深度描边） ====================
 const postScene = new THREE.Scene()
 const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
 
@@ -116,7 +120,6 @@ const postMaterial = new THREE.ShaderMaterial({
     uCameraFar: { value: camera.far },
     uLevels: { value: 16.0 },
     uDepthThreshold: { value: 0.02 },
-    // 感知空间描边色，使用 Vector3 避免被 ColorManagement 隐式做色彩空间转换
     uOutlineColor: { value: new THREE.Vector3(0.04, 0.04, 0.07) },
   },
   vertexShader: /* glsl */ `
@@ -153,7 +156,7 @@ const postMaterial = new THREE.ShaderMaterial({
       vec3 perceptual = pow(color, vec3(1.0 / 2.2));
       vec3 quantized = floor(perceptual * uLevels + 0.5) / uLevels;
 
-      // 2. 四邻域线性深度采样（上下左右各 1 像素）与相对深度差计算
+      // 2. 四邻域二阶拉普拉斯相对深度差检测边缘，避免远处地面斜坡误判
       vec2 texelSize = 1.0 / uResolution;
       float centerDepth = readLinearDepth(vUv);
       float dL = readLinearDepth(vUv - vec2(texelSize.x, 0.0));
@@ -161,8 +164,6 @@ const postMaterial = new THREE.ShaderMaterial({
       float dU = readLinearDepth(vUv + vec2(0.0, texelSize.y));
       float dD = readLinearDepth(vUv - vec2(0.0, texelSize.y));
 
-      // 拉普拉斯（二阶差分）：对平面的深度梯度不敏感，只对深度不连续处响应
-      // 一阶差分 |dR-dL| 在远处地面（视线近乎平行地面）会误判为边缘，故改用二阶
       float lap = abs(dR + dL - 2.0 * centerDepth) + abs(dU + dD - 2.0 * centerDepth);
       float rel = lap / max(centerDepth, 1e-4);
       float isEdge = step(uDepthThreshold, rel);
@@ -182,28 +183,195 @@ const postMaterial = new THREE.ShaderMaterial({
 })
 
 const postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMaterial)
-// 置于正交相机 [-1, 0] 深度区间中点，避免落于近裁剪面边界
 postQuad.position.z = -0.5
 postScene.add(postQuad)
 
-// 空格键切换后处理开关，便于对比原图与像素化描边效果
+// ==================== 驾驶控制 & 相机跟随 + 像素吸附 ====================
+const MAX_FORWARD_SPEED = 6.0 // 前进速度（单位/秒）
+const MAX_BACKWARD_SPEED = 3.0 // 后退速度（单位/秒）
+const TURN_SPEED = 1.8 // 转向角速度（弧度/秒）
+
+// 按键状态对象，由 keydown / keyup 持续维护
+const keys = {
+  forward: false,
+  backward: false,
+  left: false,
+  right: false,
+}
+
 let postProcessEnabled = true
+let pixelSnapEnabled = false // 按 R 切换相机像素吸附，默认关闭：透视投影下无法完美对齐（见 docs/PROGRESS.md）
+
+// 状态 HUD：左上角显示当前开关状态，避免"不知道现在是开还是关"
+const hud = document.createElement('div')
+hud.style.cssText =
+  'position:fixed;left:10px;top:10px;z-index:10;pointer-events:none;' +
+  'font:12px/1.6 ui-monospace,Consolas,monospace;color:#9fd8b0;' +
+  'text-shadow:0 0 4px #000,0 0 2px #000;letter-spacing:.5px'
+document.body.appendChild(hud)
+
+function updateHud() {
+  hud.textContent =
+    `SNAP ${pixelSnapEnabled ? 'ON ' : 'OFF'}` +
+    `  ·  POST ${postProcessEnabled ? 'ON ' : 'OFF'}` +
+    `  ·  [R] 防抖  [空格] 后处理`
+}
+updateHud()
+
+function setKeyState(code, pressed) {
+  switch (code) {
+    case 'KeyW':
+    case 'ArrowUp':
+      keys.forward = pressed
+      return true
+    case 'KeyS':
+    case 'ArrowDown':
+      keys.backward = pressed
+      return true
+    case 'KeyA':
+    case 'ArrowLeft':
+      keys.left = pressed
+      return true
+    case 'KeyD':
+    case 'ArrowRight':
+      keys.right = pressed
+      return true
+    default:
+      return false
+  }
+}
 
 window.addEventListener('keydown', (event) => {
   if (event.code === 'Space' && !event.repeat) {
     event.preventDefault()
     postProcessEnabled = !postProcessEnabled
     console.log(`后处理: ${postProcessEnabled ? '开启' : '关闭'}`)
+    updateHud()
+    return
+  }
+
+  if (event.code === 'KeyR' && !event.repeat) {
+    pixelSnapEnabled = !pixelSnapEnabled
+    console.log(`相机像素吸附: ${pixelSnapEnabled ? '开启' : '关闭'}`)
+    updateHud()
+    return
+  }
+
+  if (setKeyState(event.code, true) && event.code.startsWith('Arrow')) {
+    event.preventDefault()
   }
 })
+
+window.addEventListener('keyup', (event) => {
+  setKeyState(event.code, false)
+})
+
+// 窗口失焦时清空按键状态，防止切窗导致按键卡住
+window.addEventListener('blur', () => {
+  keys.forward = false
+  keys.backward = false
+  keys.left = false
+  keys.right = false
+})
+
+// 相机跟随与像素吸附复用的向量
+// smoothCamPos / smoothLookAt 仅保存连续 lerp 内部状态，绝不被像素量化污染
+const UP_AXIS = new THREE.Vector3(0, 1, 0)
+const desiredCamPos = new THREE.Vector3()
+const desiredLookAt = new THREE.Vector3()
+const smoothCamPos = CAM_OFFSET.clone()
+const smoothLookAt = LOOK_OFFSET.clone()
+const snappedCamPos = new THREE.Vector3()
+const snappedLookAt = new THREE.Vector3()
+const snapDelta = new THREE.Vector3()
+
+function updateVehicle(dt) {
+  // 松开按键速度立即归零，不产生滑行
+  let speed = 0
+  if (keys.forward && !keys.backward) {
+    speed = MAX_FORWARD_SPEED
+  } else if (keys.backward && !keys.forward) {
+    speed = -MAX_BACKWARD_SPEED
+  }
+
+  // 转向仅在有速度时生效，静止时不转
+  if (speed !== 0) {
+    let steer = 0
+    if (keys.left) steer += 1
+    if (keys.right) steer -= 1
+
+    // 倒车时反向转向，符合直觉
+    const turnSign = speed > 0 ? 1 : -1
+    vehicle.rotation.y += steer * turnSign * TURN_SPEED * dt
+
+    // 沿载具当前朝向（车头朝 -Z）做帧率无关积分
+    const yaw = vehicle.rotation.y
+    const forwardX = -Math.sin(yaw)
+    const forwardZ = -Math.cos(yaw)
+    vehicle.position.x += forwardX * speed * dt
+    vehicle.position.z += forwardZ * speed * dt
+  }
+}
+
+function updateCamera(dt) {
+  const yaw = vehicle.rotation.y
+  const lerpAlpha = 1 - Math.pow(0.001, dt)
+
+  // 仅更新连续 lerp 状态，不直接写入量化结果
+  desiredCamPos
+    .copy(CAM_OFFSET)
+    .applyAxisAngle(UP_AXIS, yaw)
+    .add(vehicle.position)
+  smoothCamPos.lerp(desiredCamPos, lerpAlpha)
+
+  desiredLookAt
+    .copy(LOOK_OFFSET)
+    .applyAxisAngle(UP_AXIS, yaw)
+    .add(vehicle.position)
+  smoothLookAt.lerp(desiredLookAt, lerpAlpha)
+
+  camera.position.copy(smoothCamPos)
+  camera.lookAt(smoothLookAt)
+}
+
+function applyCameraPixelSnap() {
+  if (!pixelSnapEnabled) return
+
+  // 1. 计算相机到注视点的距离及单渲染像素对应的世界尺寸
+  const camDist = smoothCamPos.distanceTo(smoothLookAt)
+  const worldPerPixel =
+    (2.0 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camDist) /
+    RENDER_HEIGHT
+
+  if (worldPerPixel <= 0) return
+
+  // 2. 将相机位置 x/y/z 量化到 worldPerPixel 的整数倍
+  snappedCamPos.set(
+    Math.round(smoothCamPos.x / worldPerPixel) * worldPerPixel,
+    Math.round(smoothCamPos.y / worldPerPixel) * worldPerPixel,
+    Math.round(smoothCamPos.z / worldPerPixel) * worldPerPixel
+  )
+
+  // 3. 将同一量化位移同步施加到注视点，避免独立舍入的相位差造成朝向轻微摇晃
+  snapDelta.subVectors(snappedCamPos, smoothCamPos)
+  snappedLookAt.copy(smoothLookAt).add(snapDelta)
+
+  camera.position.copy(snappedCamPos)
+  camera.lookAt(snappedLookAt)
+}
 
 // ==================== 主循环 ====================
 const clock = new THREE.Clock()
 
 function animate() {
   requestAnimationFrame(animate)
-  const t = clock.getElapsedTime()
-  vehicle.rotation.y = t * 0.4
+
+  // 每帧仅调用一次 getDelta()，并限制单帧上限防止切后台回来产生大幅跳变
+  const dt = Math.min(clock.getDelta(), 0.1)
+
+  updateVehicle(dt)
+  updateCamera(dt)
+  applyCameraPixelSnap()
 
   if (postProcessEnabled) {
     // Pass 1：将 3D 场景的颜色与深度写入 320×180 RT
