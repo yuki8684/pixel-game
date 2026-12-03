@@ -1,6 +1,6 @@
 # 像素化渲染管线 · 进度记录
 
-> 最后更新：2026-12-03 ｜ 进度 13/25（52%）｜ P2 管线全通
+> 最后更新：2026-12-03 ｜ 进度 16/25（64%）｜ 已上线
 
 ## 管线四步现状
 
@@ -67,6 +67,19 @@ float rel = lap / max(centerDepth, 1e-4);
 - 用 `WebGLRenderer`，不用 `WebGPURenderer`：后者不支持 `EffectComposer` 与 `ShaderMaterial`，且 WebGL2 回退后端同样不支持 GLSL。
 - 手写三段式后处理，不用 `EffectComposer`：后者 clone render target 时会丢失 `depthTexture`。
 - 实现顺序 ①②④③：描边阈值必须在稳定画面上调；防抖等到有相机移动后再做。
+
+## 部署
+
+- 线上地址：https://yuki8684.github.io/pixel-game/
+- 方式：GitHub Actions（`.github/workflows/deploy.yml`），push 到 `main` 自动构建并部署
+- `vite.config.js` 的 `base: './'` 是子路径部署的关键，缺了会 404 白屏
+- 线上实测：HTTP 200，资源路径 `./assets/...`，画面渲染与本地一致
+
+## 未完成项
+
+- **P1-01 ~ P1-05、P1-07（AI 生成真车）**：当前用程序化占位车（Box + Cylinder 拼装），不影响管线验证；AI 真车属可选支线
+- **P3-01（地面棋盘）**：当前是纯色地面，画面偏空，加棋盘格能明显提升速度感
+- **P3-05（手感调优）**：速度、转向、跟随延迟目前都是初值
 
 ## 运行
 
