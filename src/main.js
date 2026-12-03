@@ -59,10 +59,47 @@ for (const x of [-0.55, 0.55]) {
 }
 
 // 地面：200×200，够车开出视野，地平线也接近真实位置
-const ground = new THREE.Mesh(
-  new THREE.PlaneGeometry(200, 200),
-  new THREE.MeshLambertMaterial({ color: 0x3a4a3a })
-)
+// 棋盘格用 onBeforeCompile 注入到 Lambert 材质，保留原有光照；
+// 关键在于距离淡出：远处的格子小于一个渲染像素，若不淡出会产生摩尔纹噪点
+const groundMaterial = new THREE.MeshLambertMaterial({ color: 0x3a4a3a })
+groundMaterial.onBeforeCompile = (shader) => {
+  shader.uniforms.uCellSize = { value: 4.0 }
+  shader.uniforms.uFadeNear = { value: 18.0 }
+  shader.uniforms.uFadeFar = { value: 34.0 }
+  shader.uniforms.uCheckStrength = { value: 1.6 }
+
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
+    .replace(
+      '#include <begin_vertex>',
+      '#include <begin_vertex>\nvWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;'
+    )
+
+  shader.fragmentShader = shader.fragmentShader
+    .replace(
+      '#include <common>',
+      `#include <common>
+       varying vec3 vWorldPos;
+       uniform float uCellSize;
+       uniform float uFadeNear;
+       uniform float uFadeFar;
+       uniform float uCheckStrength;`
+    )
+    .replace(
+      '#include <color_fragment>',
+      `#include <color_fragment>
+       {
+         vec2 cell = floor(vWorldPos.xz / uCellSize);
+         float checker = mod(cell.x + cell.y, 2.0);
+         float dist = distance(vWorldPos, cameraPosition);
+         float fade = 1.0 - smoothstep(uFadeNear, uFadeFar, dist);
+         vec3 checkColor = mix(diffuseColor.rgb * uCheckStrength, diffuseColor.rgb, checker);
+         diffuseColor.rgb = mix(diffuseColor.rgb, checkColor, fade);
+       }`
+    )
+}
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), groundMaterial)
 ground.rotation.x = -Math.PI / 2
 ground.position.y = 0
 scene.add(ground)
