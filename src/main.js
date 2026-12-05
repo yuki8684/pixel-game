@@ -222,9 +222,26 @@ postQuad.position.z = -0.5
 postScene.add(postQuad)
 
 // ==================== 驾驶控制 & 相机跟随 + 像素吸附 ====================
-const MAX_FORWARD_SPEED = 6.0 // 前进速度（单位/秒）
-const MAX_BACKWARD_SPEED = 3.0 // 后退速度（单位/秒）
+const MAX_FORWARD_SPEED = 6.0 // 前进最高速（单位/秒）
+const MAX_BACKWARD_SPEED = 3.0 // 后退最高速（单位/秒）
 const TURN_SPEED = 1.8 // 转向角速度（弧度/秒）
+const ACCEL = 9.0 // 加速度（单位/秒²），决定起步冲劲
+const BRAKE = 14.0 // 刹车/反向加速度
+const DRAG = 6.0 // 松开按键后的自然减速
+
+let currentSpeed = 0 // 当前速度：由加减速模型驱动，不再瞬时归零
+
+// 调试入口：在浏览器 Console 里改 window.TUNING 的字段即可实时生效，无需改代码
+// 例：TUNING.accel = 15    TUNING.maxForward = 9    TUNING.turn = 2.4
+const TUNING = {
+  maxForward: MAX_FORWARD_SPEED,
+  maxBackward: MAX_BACKWARD_SPEED,
+  turn: TURN_SPEED,
+  accel: ACCEL,
+  brake: BRAKE,
+  drag: DRAG,
+}
+window.TUNING = TUNING
 
 // 按键状态对象，由 keydown / keyup 持续维护
 const keys = {
@@ -321,30 +338,42 @@ const snappedLookAt = new THREE.Vector3()
 const snapDelta = new THREE.Vector3()
 
 function updateVehicle(dt) {
-  // 松开按键速度立即归零，不产生滑行
-  let speed = 0
-  if (keys.forward && !keys.backward) {
-    speed = MAX_FORWARD_SPEED
-  } else if (keys.backward && !keys.forward) {
-    speed = -MAX_BACKWARD_SPEED
-  }
+  const throttle = (keys.forward ? 1 : 0) - (keys.backward ? 1 : 0)
 
-  // 转向仅在有速度时生效，静止时不转
-  if (speed !== 0) {
+  if (throttle > 0) {
+    currentSpeed += TUNING.accel * dt
+  } else if (throttle < 0) {
+    currentSpeed -= TUNING.brake * dt
+  } else {
+    // 无输入时按阻力自然衰减，不会瞬间停住
+    const drag = TUNING.drag * dt
+    currentSpeed =
+      Math.abs(currentSpeed) <= drag
+        ? 0
+        : currentSpeed - Math.sign(currentSpeed) * drag
+  }
+  currentSpeed = THREE.MathUtils.clamp(
+    currentSpeed,
+    -TUNING.maxBackward,
+    TUNING.maxForward
+  )
+
+  const speed = currentSpeed
+  if (Math.abs(speed) > 0.05) {
     let steer = 0
     if (keys.left) steer += 1
     if (keys.right) steer -= 1
 
     // 倒车时反向转向，符合直觉
     const turnSign = speed > 0 ? 1 : -1
-    vehicle.rotation.y += steer * turnSign * TURN_SPEED * dt
+    // 高速时转向变迟钝，避免高速原地打转
+    const speedFactor = 1 - 0.35 * (Math.abs(speed) / TUNING.maxForward)
+    vehicle.rotation.y += steer * turnSign * TUNING.turn * speedFactor * dt
 
     // 沿载具当前朝向（车头朝 -Z）做帧率无关积分
     const yaw = vehicle.rotation.y
-    const forwardX = -Math.sin(yaw)
-    const forwardZ = -Math.cos(yaw)
-    vehicle.position.x += forwardX * speed * dt
-    vehicle.position.z += forwardZ * speed * dt
+    vehicle.position.x += -Math.sin(yaw) * speed * dt
+    vehicle.position.z += -Math.cos(yaw) * speed * dt
 
     // 轮子滚动：几何已沿 X 轴烘焙，绕局部 X 轴转即滚动；半径 0.28
     if (wheels.length > 0) {
