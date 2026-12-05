@@ -1,6 +1,6 @@
 # 像素化渲染管线 · 进度记录
 
-> 最后更新：2026-12-03 ｜ 进度 17/25（68%）｜ 已上线
+> 最后更新：2026-12-05 ｜ 进度 24/25（96%）｜ 已上线
 
 ## 管线四步现状
 
@@ -62,6 +62,12 @@ float rel = lap / max(centerDepth, 1e-4);
 
    仅正交投影（所有深度 wpp 相同）能完美对齐。若后续要正宗防抖，二选一：改正交相机（失去透视纵深），或把渲染分辨率提到 480×270（削弱像素感）。
 
+6. **GLB 的 baseColorFactor 不能直接继承给 Lambert 材质**
+
+   glTF 里的 `baseColorFactor` 是线性空间值，而 `new MeshLambertMaterial({ color })` 会按 sRGB 解释它，导致双重转换。实测车身从深红 `(161,44,44)` 变成发粉的 `(161,95,79)`，轮子从近黑变成中灰 `(79,79,79)`。
+
+   修法：不继承，按部件名硬编码纯色。这条对任何"GLB + 纯色场景"的组合都成立。
+
 ## 技术决策
 
 - 用 `WebGLRenderer`，不用 `WebGPURenderer`：后者不支持 `EffectComposer` 与 `ShaderMaterial`，且 WebGL2 回退后端同样不支持 GLSL。
@@ -77,8 +83,18 @@ float rel = lap / max(centerDepth, 1e-4);
 
 ## 未完成项
 
-- **P1-01 ~ P1-05、P1-07（AI 生成真车）**：当前用程序化占位车（Box + Cylinder 拼装），不影响管线验证；AI 真车属可选支线
-- **P3-05（手感调优）**：速度、转向、跟随延迟目前都是初值
+- **P3-05（手感调优）**：速度、转向、跟随延迟目前都是初值，决定不做
+
+## 素材管线
+
+原计划用 AI 图生 3D（Tripo / Hunyuan3D），实际改为 **Blender Python 脚本建模**：
+
+- 原因：Tripo 免费档每月仅 200 积分（约 8 次生成），Hunyuan3D 的 HF Space 免费账号每天只有几分钟 GPU。两者都会把素材阶段卡在额度上。
+- 做法：Gemini 写 Blender 脚本 → Blender 执行建模 → 导出 GLB → three.js 加载。
+- 产出：`public/models/car.glb`，6 个 mesh（Car_Body / Car_Cabin / Wheel_FL·FR·RL·RR）、3 个纯色材质、360 三角面。
+- 好处：形状完全可控（尺寸、朝向、原点一次到位），不需要在 Blender 里对着 AI 生成的歪模型反复修；四个轮子独立命名，可直接按速度滚动。
+
+**对像素化管线来说，脚本建模与 AI 生成的最终画面无差别**——320×180 + 16 档限色 + 1px 描边会抹掉倒角、细分等所有细节差异。AI 生成的价值在有机曲面（生物、树木），不在规整的工业形体。
 
 ## 运行
 
