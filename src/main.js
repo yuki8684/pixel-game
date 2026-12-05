@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
 // ==================== 渲染器 ====================
 const renderer = new THREE.WebGLRenderer({ antialias: false })
@@ -24,38 +25,35 @@ const camera = new THREE.PerspectiveCamera(
 camera.position.copy(CAM_OFFSET)
 camera.lookAt(LOOK_OFFSET)
 
-// 载具（车头朝 -Z，与相机在 +Z 的跟车视角一致）
+// 载具：从 GLB 加载（Blender 导出 +Y Up，车头朝 -Z，原点在车底中心，360 面）
+// vehicle 这个 Group 是驾驶逻辑的唯一挂载点，不要改成直接操作模型
 const vehicle = new THREE.Group()
 scene.add(vehicle)
 
-const body = new THREE.Mesh(
-  new THREE.BoxGeometry(1.0, 0.5, 2.0),
-  new THREE.MeshLambertMaterial({ color: 0xe8453c, flatShading: true })
-)
-body.position.set(0, 0.55, 0)
-vehicle.add(body)
+const wheels = []
 
-// 驾驶舱偏向 +Z（靠近相机一侧），即位于车身后部，车头因此朝 -Z
-const cockpit = new THREE.Mesh(
-  new THREE.BoxGeometry(0.85, 0.45, 1.0),
-  new THREE.MeshLambertMaterial({ color: 0x2a2d3a, flatShading: true })
-)
-cockpit.position.set(0, 1.02, 0.15)
-vehicle.add(cockpit)
+try {
+  const gltf = await new GLTFLoader().loadAsync(
+    `${import.meta.env.BASE_URL}models/car.glb`
+  )
+  gltf.scene.traverse((obj) => {
+    if (!obj.isMesh) return
+    // GLB 的 baseColorFactor 色彩空间与 Lambert 预期不一致，继承过来会偏色（实测车身发粉）；
+    // 直接按部件名给纯色，保证与场景其余部分同一套 Lambert 光照体系
+    let color = 0xffffff
+    if (/body/i.test(obj.name)) color = 0xe8453c
+    else if (/cabin/i.test(obj.name)) color = 0x2a2d3a
+    else if (/wheel/i.test(obj.name)) color = 0x1a1a20
 
-const wheelGeometry = new THREE.CylinderGeometry(0.28, 0.28, 0.18, 8)
-wheelGeometry.rotateZ(Math.PI / 2)
-const wheelMaterial = new THREE.MeshLambertMaterial({
-  color: 0x1a1a20,
-  flatShading: true,
-})
-
-for (const x of [-0.55, 0.55]) {
-  for (const z of [-0.62, 0.62]) {
-    const wheel = new THREE.Mesh(wheelGeometry, wheelMaterial)
-    wheel.position.set(x, 0.28, z)
-    vehicle.add(wheel)
-  }
+    const src = obj.material
+    obj.material = new THREE.MeshLambertMaterial({ color, flatShading: true })
+    src.dispose()
+    if (/^Wheel_/i.test(obj.name)) wheels.push(obj)
+  })
+  vehicle.add(gltf.scene)
+  console.log(`载具已加载：${wheels.length} 个轮子可独立转动`)
+} catch (err) {
+  console.error('载具 GLB 加载失败', err)
 }
 
 // 地面：200×200，够车开出视野，地平线也接近真实位置
@@ -347,6 +345,12 @@ function updateVehicle(dt) {
     const forwardZ = -Math.cos(yaw)
     vehicle.position.x += forwardX * speed * dt
     vehicle.position.z += forwardZ * speed * dt
+
+    // 轮子滚动：几何已沿 X 轴烘焙，绕局部 X 轴转即滚动；半径 0.28
+    if (wheels.length > 0) {
+      const spin = (speed * dt) / 0.28
+      for (const w of wheels) w.rotation.x += spin
+    }
   }
 }
 
